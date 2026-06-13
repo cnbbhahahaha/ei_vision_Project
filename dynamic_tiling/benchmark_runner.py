@@ -1,7 +1,9 @@
 """
 第7层：四策略对比实验 + 出图
-在 VisDrone2019 验证集上跑 4 种策略的完整对比实验：
-  FULL_IMAGE / RESIZE_640 / FIXED_TILE_1024 / DYNAMIC_TILE
+在 VisDrone2019 / DOTAv1 验证集上跑 4 种策略的完整对比实验：
+  FULL_IMAGE / RESIZE / FIXED_TILE_1024 / DYNAMIC_TILE
+支持 detect (水平框) 和 obb (旋转框) 两种检测模式。
+通过 --dataset 参数自动切换默认配置。
 """
 
 import json
@@ -19,13 +21,13 @@ from ultralytics import YOLO
 if not __package__:
     from image_slicer import slice_image
     from tile_inference import TileInferenceEngine
-    from tile_nms import merge_tiles
+    from tile_nms import merge_tiles, _iou_obb, _iou_single
     from dynamic_tile_predictor import DynamicTilePredictor
     from vram_monitor import VRAMMonitor
 else:
     from .image_slicer import slice_image
     from .tile_inference import TileInferenceEngine
-    from .tile_nms import merge_tiles
+    from .tile_nms import merge_tiles, _iou_obb, _iou_single
     from .dynamic_tile_predictor import DynamicTilePredictor
     from .vram_monitor import VRAMMonitor
 
@@ -34,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 class Strategy(Enum):
     FULL_IMAGE = "Full Image"
-    RESIZE_640 = "Resize 640"
+    RESIZE_640 = "Resize"  # 实际尺寸由 BenchmarkRunner.resize_size 决定
     FIXED_TILE_1024 = "Fixed Tile 1024"
     DYNAMIC_TILE = "Dynamic Tile (Ours)"
 
@@ -46,10 +48,21 @@ def _compute_ap_per_class_from_txts(
     label_dir: str,
     num_classes: int = 10,
     iou_threshold: float = 0.5,
+    task: str = "detect",
 ) -> tuple:
     """
     从 YOLO 格式 txt 文件中计算 mAP@iou_threshold。
     简化实现：计算每个类别的 AP，然后取平均。
+
+    Args:
+        pred_dir: 预测 txt 目录
+        label_dir: 标签 txt 目录
+        num_classes: 类别数
+        iou_threshold: IoU 阈值
+        task: "detect" (水平框) 或 "obb" (旋转框)
+
+    Returns:
+        float: mAP 值
     """
     from collections import defaultdict
 
@@ -69,19 +82,33 @@ def _compute_ap_per_class_from_txts(
             with open(label_file) as f:
                 for line in f:
                     parts = line.strip().split()
-                    if len(parts) >= 5:
-                        cls_id = int(parts[0])
-                        all_gt[cls_id].append((name, list(map(float, parts[1:5]))))
+                    if task == "obb":
+                        if len(parts) >= 9:
+                            cls_id = int(parts[0])
+                            # OBB label: cls x1 y1 x2 y2 x3 y3 x4 y4
+                            all_gt[cls_id].append((name, list(map(float, parts[1:9]))))
+                    else:
+                        if len(parts) >= 5:
+                            cls_id = int(parts[0])
+                            all_gt[cls_id].append((name, list(map(float, parts[1:5]))))
 
         # 读取预测
         with open(txt_file) as f:
             for line in f:
                 parts = line.strip().split()
-                if len(parts) >= 6:
-                    cls_id = int(parts[0])
-                    xc, yc, w, h = map(float, parts[1:5])
-                    conf = float(parts[5])
-                    all_pred[cls_id].append((name, [xc, yc, w, h], conf))
+                if task == "obb":
+                    if len(parts) >= 10:
+                        cls_id = int(parts[0])
+                        # OBB pred: cls x1 y1 x2 y2 x3 y3 x4 y4 conf
+                        coords = list(map(float, parts[1:9]))
+                        conf = float(parts[9])
+                        all_pred[cls_id].append((name, coords, conf))
+                else:
+                    if len(parts) >= 6:
+                        cls_id = int(parts[0])
+                        xc, yc, w, h = map(float, parts[1:5])
+                        conf = float(parts[5])
+                        all_pred[cls_id].append((name, [xc, yc, w, h], conf))
 
     # 对每个类别计算 AP
     aps = []
@@ -108,13 +135,6 @@ def _compute_ap_per_class_from_txts(
         gt_matched: dict[str, set] = defaultdict(set)
 
         for i, (p_name, p_box, _) in enumerate(pred_for_class):
-            # p_box 是 [xc, yc, w, h] 归一化
-            px, py, pw, ph = p_box
-            px1 = px - pw / 2
-            py1 = py - ph / 2
-            px2 = px + pw / 2
-            py2 = py + ph / 2
-
             best_iou = 0.0
             best_j = -1
             for j, (g_name, g_box) in enumerate(gt_for_class):
@@ -122,19 +142,33 @@ def _compute_ap_per_class_from_txts(
                     continue
                 if g_name != p_name:
                     continue
-                gx, gy, gw, gh = g_box
-                gx1 = gx - gw / 2
-                gy1 = gy - gh / 2
-                gx2 = gx + gw / 2
-                gy2 = gy + gh / 2
 
-                ix1 = max(px1, gx1)
-                iy1 = max(py1, gy1)
-                ix2 = min(px2, gx2)
-                iy2 = min(py2, gy2)
-                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-                union = pw * ph + gw * gh - inter
-                iou = inter / union if union > 0 else 0.0
+                if task == "obb":
+                    # p_box 和 g_box 都是 8 值归一化坐标 [x1,y1,x2,y2,x3,y3,x4,y4]
+                    p_arr = np.array(p_box, dtype=np.float32)
+                    g_arr = np.array(g_box, dtype=np.float32)
+                    iou = _iou_obb(p_arr, g_arr)
+                else:
+                    # p_box 是 [xc, yc, w, h] 归一化
+                    px, py, pw, ph = p_box
+                    px1 = px - pw / 2
+                    py1 = py - ph / 2
+                    px2 = px + pw / 2
+                    py2 = py + ph / 2
+
+                    gx, gy, gw, gh = g_box
+                    gx1 = gx - gw / 2
+                    gy1 = gy - gh / 2
+                    gx2 = gx + gw / 2
+                    gy2 = gy + gh / 2
+
+                    ix1 = max(px1, gx1)
+                    iy1 = max(py1, gy1)
+                    ix2 = min(px2, gx2)
+                    iy2 = min(py2, gy2)
+                    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                    union = pw * ph + gw * gh - inter
+                    iou = inter / union if union > 0 else 0.0
 
                 if iou >= iou_threshold and iou > best_iou:
                     best_iou = iou
@@ -174,12 +208,25 @@ class BenchmarkRunner:
         val_images_dir: str,
         val_labels_dir: str,
         output_dir: str = "runs/dynamic_tiling_benchmark",
+        task: str = "detect",
+        resize_size: int = 640,
     ):
+        """
+        Args:
+            model_path: YOLO 模型权重路径
+            val_images_dir: 验证集图片目录
+            val_labels_dir: 验证集标签目录
+            output_dir: 输出目录
+            task: "detect" (水平框) 或 "obb" (旋转框)
+            resize_size: RESIZE 策略的目标尺寸 (detect=640, obb=1024)
+        """
         self.model_path = model_path
         self.val_images_dir = Path(val_images_dir)
         self.val_labels_dir = Path(val_labels_dir)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.task = task
+        self.resize_size = resize_size
 
         self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -201,7 +248,7 @@ class BenchmarkRunner:
     ) -> dict:
         """运行单个策略，返回 {peak_vram_mb, total_infer_time_s, num_frames}"""
         logger.info("=" * 60)
-        logger.info("Running strategy: %s", strategy.value)
+        logger.info("Running strategy: %s (task=%s)", strategy.value, self.task)
         logger.info("=" * 60)
 
         torch.cuda.empty_cache()
@@ -213,10 +260,11 @@ class BenchmarkRunner:
         model = YOLO(self.model_path)
         model.to(self.device)
 
-        engine = TileInferenceEngine(model=model, device=self.device)
+        engine = TileInferenceEngine(model=model, device=self.device, task=self.task)
         peak_vram_mb = 0.0
         total_infer_time_s = 0.0
         num_frames = 0
+        num_cols = 10 if self.task == "obb" else 6
 
         for img_path in tqdm(self.image_paths, desc=strategy.value):
             image = cv2.imread(str(img_path))
@@ -230,42 +278,65 @@ class BenchmarkRunner:
             if strategy == Strategy.FULL_IMAGE:
                 try:
                     with torch.no_grad():
-                        results = model(image, conf=0.25, iou=0.45, verbose=False)
+                        results = model(image, conf=0.25, iou=0.45, verbose=False, task=self.task)
                 except torch.cuda.OutOfMemoryError:
                     logger.error("FULL_IMAGE OOM on %s", img_path.name)
                     return {"peak_vram_mb": float("inf"), "total_infer_time_s": 0, "num_frames": num_frames, "oom": True}
                 result = results[0]
-                if result.boxes is not None and len(result.boxes) > 0:
-                    dets = result.boxes.data.cpu().numpy().copy()
+                if self.task == "obb":
+                    if result.obb is not None and len(result.obb) > 0:
+                        corners = result.obb.xyxyxyxy.cpu().numpy().reshape(-1, 8)
+                        conf = result.obb.conf.cpu().numpy().reshape(-1, 1)
+                        cls = result.obb.cls.cpu().numpy().reshape(-1, 1)
+                        dets = np.concatenate([corners, conf, cls], axis=1)
+                    else:
+                        dets = np.empty((0, num_cols), dtype=np.float32)
                 else:
-                    dets = np.empty((0, 6), dtype=np.float32)
+                    if result.boxes is not None and len(result.boxes) > 0:
+                        dets = result.boxes.data.cpu().numpy().copy()
+                    else:
+                        dets = np.empty((0, num_cols), dtype=np.float32)
 
             elif strategy == Strategy.RESIZE_640:
-                resized = cv2.resize(image, (640, 640))
+                rs = self.resize_size
+                resized = cv2.resize(image, (rs, rs))
                 with torch.no_grad():
-                    results = model(resized, conf=0.25, iou=0.45, verbose=False)
+                    results = model(resized, conf=0.25, iou=0.45, verbose=False, task=self.task)
                 result = results[0]
-                if result.boxes is not None and len(result.boxes) > 0:
-                    dets_raw = result.boxes.data.cpu().numpy().copy()
-                    # 坐标回放到原图
-                    scale_x = W / 640.0
-                    scale_y = H / 640.0
-                    dets = np.empty_like(dets_raw)
-                    dets[:, :] = dets_raw[:, :]
-                    dets[:, 0] *= scale_x
-                    dets[:, 2] *= scale_x
-                    dets[:, 1] *= scale_y
-                    dets[:, 3] *= scale_y
+                if self.task == "obb":
+                    if result.obb is not None and len(result.obb) > 0:
+                        corners = result.obb.xyxyxyxy.cpu().numpy().reshape(-1, 8)
+                        conf = result.obb.conf.cpu().numpy().reshape(-1, 1)
+                        cls = result.obb.cls.cpu().numpy().reshape(-1, 1)
+                        dets_raw = np.concatenate([corners, conf, cls], axis=1)
+                        scale_x = W / rs
+                        scale_y = H / rs
+                        dets = dets_raw.copy()
+                        # OBB: 缩放全部 8 个坐标值
+                        for col in range(8):
+                            dets[:, col] *= scale_x if col % 2 == 0 else scale_y
+                    else:
+                        dets = np.empty((0, num_cols), dtype=np.float32)
                 else:
-                    dets = np.empty((0, 6), dtype=np.float32)
+                    if result.boxes is not None and len(result.boxes) > 0:
+                        dets_raw = result.boxes.data.cpu().numpy().copy()
+                        scale_x = W / rs
+                        scale_y = H / rs
+                        dets = np.empty_like(dets_raw)
+                        dets[:, :] = dets_raw[:, :]
+                        dets[:, 0] *= scale_x
+                        dets[:, 2] *= scale_x
+                        dets[:, 1] *= scale_y
+                        dets[:, 3] *= scale_y
+                    else:
+                        dets = np.empty((0, num_cols), dtype=np.float32)
 
             elif strategy == Strategy.FIXED_TILE_1024:
                 tiles = slice_image(image, tile_size=1024, overlap_ratio=0.10)
                 tile_dets = engine.run(tiles)
-                dets = merge_tiles(tile_dets)
+                dets = merge_tiles(tile_dets, task=self.task)
 
             elif strategy == Strategy.DYNAMIC_TILE:
-                # DYNAMIC_TILE 请使用 _run_dynamic_tile_strategy() 方法
                 raise NotImplementedError(
                     "Use _run_dynamic_tile_strategy() for Dynamic Tile"
                 )
@@ -273,7 +344,7 @@ class BenchmarkRunner:
             t1 = time.perf_counter()
             total_infer_time_s += (t1 - t0)
 
-            # 用 pynvml 读取真实 GPU 显存占用（非 PyTorch allocator 视角）
+            # 用 pynvml 读取真实 GPU 显存占用
             peak = self.vram_monitor.probe().used_mb
             if peak > peak_vram_mb:
                 peak_vram_mb = peak
@@ -281,13 +352,28 @@ class BenchmarkRunner:
             # 写 YOLO 格式 txt
             txt_path = out_dir / f"{img_path.stem}.txt"
             with open(txt_path, "w") as f:
-                for det in dets:
-                    x1, y1, x2, y2, conf, cls_id = det
-                    x_center = ((x1 + x2) / 2.0) / W
-                    y_center = ((y1 + y2) / 2.0) / H
-                    w_norm = (x2 - x1) / W
-                    h_norm = (y2 - y1) / H
-                    f.write(f"{int(cls_id)} {x_center:.6f} {y_center:.6f} {w_norm:.6f} {h_norm:.6f} {conf:.6f}\n")
+                if self.task == "obb":
+                    for det in dets:
+                        cls_id = int(det[9])
+                        x1, y1 = det[0] / W, det[1] / H
+                        x2, y2 = det[2] / W, det[3] / H
+                        x3, y3 = det[4] / W, det[5] / H
+                        x4, y4 = det[6] / W, det[7] / H
+                        conf = det[8]
+                        f.write(
+                            f"{cls_id} "
+                            f"{x1:.6f} {y1:.6f} {x2:.6f} {y2:.6f} "
+                            f"{x3:.6f} {y3:.6f} {x4:.6f} {y4:.6f} "
+                            f"{conf:.6f}\n"
+                        )
+                else:
+                    for det in dets:
+                        x1, y1, x2, y2, conf, cls_id = det
+                        x_center = ((x1 + x2) / 2.0) / W
+                        y_center = ((y1 + y2) / 2.0) / H
+                        w_norm = (x2 - x1) / W
+                        h_norm = (y2 - y1) / H
+                        f.write(f"{int(cls_id)} {x_center:.6f} {y_center:.6f} {w_norm:.6f} {h_norm:.6f} {conf:.6f}\n")
 
         return {
             "peak_vram_mb": peak_vram_mb,
@@ -299,7 +385,7 @@ class BenchmarkRunner:
     def _run_dynamic_tile_strategy(self) -> dict:
         """单独运行 DYNAMIC_TILE 策略"""
         logger.info("=" * 60)
-        logger.info("Running strategy: %s", Strategy.DYNAMIC_TILE.value)
+        logger.info("Running strategy: %s (task=%s)", Strategy.DYNAMIC_TILE.value, self.task)
         logger.info("=" * 60)
 
         torch.cuda.empty_cache()
@@ -308,7 +394,7 @@ class BenchmarkRunner:
         out_dir = self.output_dir / "dynamic_tile"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        predictor = DynamicTilePredictor(model_path=self.model_path)
+        predictor = DynamicTilePredictor(model_path=self.model_path, task=self.task)
         predictor.predict_batch(
             image_dir=str(self.val_images_dir),
             output_txt_dir=str(out_dir),
@@ -347,27 +433,30 @@ class BenchmarkRunner:
                 str(self.output_dir / "full_image"),
                 str(self.val_labels_dir),
                 iou_threshold=0.5,
+                task=self.task,
             )
             fps = stats["num_frames"] / stats["total_infer_time_s"] if stats["total_infer_time_s"] > 0 else 0
             results["Full Image"] = {
                 "peak_vram_mb": round(stats["peak_vram_mb"], 1),
                 "fps": round(fps, 2),
                 "map50": round(map50, 4),
-                "map50_95": "N/A",  # 简化：只算 mAP@0.5
+                "map50_95": "N/A",
             }
 
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
-        # 策略 2: Resize 640
-        stats = self._run_strategy(Strategy.RESIZE_640, "resize_640")
+        # 策略 2: Resize
+        resize_label = f"Resize {self.resize_size}"
+        stats = self._run_strategy(Strategy.RESIZE_640, "resize")
         map50 = _compute_ap_per_class_from_txts(
-            str(self.output_dir / "resize_640"),
+            str(self.output_dir / "resize"),
             str(self.val_labels_dir),
             iou_threshold=0.5,
+            task=self.task,
         )
         fps = stats["num_frames"] / stats["total_infer_time_s"] if stats["total_infer_time_s"] > 0 else 0
-        results["Resize 640"] = {
+        results[resize_label] = {
             "peak_vram_mb": round(stats["peak_vram_mb"], 1),
             "fps": round(fps, 2),
             "map50": round(map50, 4),
@@ -383,6 +472,7 @@ class BenchmarkRunner:
             str(self.output_dir / "fixed_tile_1024"),
             str(self.val_labels_dir),
             iou_threshold=0.5,
+            task=self.task,
         )
         fps = stats["num_frames"] / stats["total_infer_time_s"] if stats["total_infer_time_s"] > 0 else 0
         results["Fixed Tile 1024"] = {
@@ -401,6 +491,7 @@ class BenchmarkRunner:
             str(self.output_dir / "dynamic_tile"),
             str(self.val_labels_dir),
             iou_threshold=0.5,
+            task=self.task,
         )
         fps = stats["num_frames"] / stats["total_infer_time_s"] if stats["total_infer_time_s"] > 0 else 0
         results["Dynamic Tile (Ours)"] = {
@@ -473,7 +564,6 @@ class BenchmarkRunner:
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        # 风格
         try:
             plt.style.use("seaborn-v0_8-whitegrid")
         except Exception:
@@ -482,7 +572,6 @@ class BenchmarkRunner:
             except Exception:
                 plt.style.use("ggplot")
 
-        # 中文字体
         try:
             plt.rcParams["font.sans-serif"] = ["SimHei", "DejaVu Sans", "sans-serif"]
             plt.rcParams["axes.unicode_minus"] = False
@@ -581,15 +670,15 @@ if __name__ == "__main__":
     )
 
     parser = argparse.ArgumentParser(description="四策略 Benchmark 对比实验")
-    parser.add_argument("--model", type=str,
-                        default="../runs/detect_yolov8m/train-4/weights/best.pt",
-                        help="YOLO 模型权重路径")
-    parser.add_argument("--images", type=str,
-                        default="D:/dataset_VisDrone2019/images/val",
-                        help="验证集图片目录")
-    parser.add_argument("--labels", type=str,
-                        default="D:/dataset_VisDrone2019/labels/val",
-                        help="验证集标签目录")
+    parser.add_argument("--dataset", type=str, choices=["visdrone", "dotav1"],
+                        default="visdrone",
+                        help="选择数据集，自动切换模型/图片/标签默认路径及检测模式")
+    parser.add_argument("--model", type=str, default=None,
+                        help="YOLO 模型权重路径 (覆盖 --dataset 默认值)")
+    parser.add_argument("--images", type=str, default=None,
+                        help="验证集图片目录 (覆盖 --dataset 默认值)")
+    parser.add_argument("--labels", type=str, default=None,
+                        help="验证集标签目录 (覆盖 --dataset 默认值)")
     parser.add_argument("--output", type=str,
                         default="../runs/dynamic_tiling_benchmark",
                         help="输出目录")
@@ -601,8 +690,32 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
+    # 根据 dataset 设置默认值
+    if args.dataset == "dotav1":
+        task = "obb"
+        default_model = "yolov8s-obb.pt"
+        default_images = "D:/dataset_DOTAv1/DOTAv1/images/val"
+        default_labels = "D:/dataset_DOTAv1/DOTAv1/labels/val"
+        resize_size = 1024
+    else:
+        task = "detect"
+        default_model = "../runs/detect_yolov8m/train-4/weights/best.pt"
+        default_images = "D:/dataset_VisDrone2019/images/val"
+        default_labels = "D:/dataset_VisDrone2019/labels/val"
+        resize_size = 640
+
+    model_path = args.model if args.model else default_model
+    images_dir = args.images if args.images else default_images
+    labels_dir = args.labels if args.labels else default_labels
+
+    logger.info("Dataset: %s | Task: %s | Resize: %d", args.dataset, task, resize_size)
+    logger.info("Model: %s", model_path)
+    logger.info("Images: %s", images_dir)
+    logger.info("Labels: %s", labels_dir)
+
     if args.plots_only:
-        runner = BenchmarkRunner(args.model, args.images, args.labels, args.output)
+        runner = BenchmarkRunner(model_path, images_dir, labels_dir, args.output,
+                                 task=task, resize_size=resize_size)
         runner.generate_dual_axis_plot(
             args.metrics_json,
             str(Path(args.output) / "dual_axis.png"),
@@ -613,7 +726,8 @@ if __name__ == "__main__":
         )
         print("Plots generated.")
     else:
-        runner = BenchmarkRunner(args.model, args.images, args.labels, args.output)
+        runner = BenchmarkRunner(model_path, images_dir, labels_dir, args.output,
+                                 task=task, resize_size=resize_size)
         results = runner.run_all()
         runner.generate_table(results)
         metrics_path = str(Path(args.output) / "dynamic_tile" / "tiling_metrics.json")

@@ -13,16 +13,26 @@ import torch
 logger = logging.getLogger(__name__)
 
 CALIBRATION_PATH = Path(__file__).parent / "tile_vram_calibration.json"
+CALIBRATION_PATH_OBB = Path(__file__).parent / "tile_vram_calibration_obb.json"
 
 DEFAULT_CALIBRATION_SIZES = [320, 416, 512, 640, 768, 960, 1024, 1280, 1536]
 
 
+def get_calibration_path(task: str = "detect") -> Path:
+    """根据 task 返回对应的校准文件路径"""
+    if task == "obb":
+        return CALIBRATION_PATH_OBB
+    return CALIBRATION_PATH
+
+
 # ── 离线标定 ──────────────────────────────────────────────────────
 
-def calibrate(model, calibration_sizes=None) -> dict:
+def calibrate(model, calibration_sizes=None, calibration_path=None) -> dict:
     """离线标定：对每个 tile_size 测量峰值显存"""
     if calibration_sizes is None:
         calibration_sizes = DEFAULT_CALIBRATION_SIZES
+    if calibration_path is None:
+        calibration_path = CALIBRATION_PATH
 
     device = next(model.model.parameters()).device
     table: dict[int, float] = {}
@@ -49,17 +59,19 @@ def calibrate(model, calibration_sizes=None) -> dict:
         logger.info("  tile_size=%d  ->  peak_vram=%.1f MB", size, net_peak_mb)
 
     # 保存 JSON
-    with open(CALIBRATION_PATH, "w") as f:
+    with open(calibration_path, "w") as f:
         json.dump({str(k): v for k, v in table.items()}, f, indent=2)
 
-    logger.info("Calibration saved to %s", CALIBRATION_PATH)
+    logger.info("Calibration saved to %s", calibration_path)
     return table
 
 
-def load_calibration_table() -> dict | None:
+def load_calibration_table(calibration_path=None) -> dict | None:
     """加载校准表，文件不存在返回 None"""
-    if CALIBRATION_PATH.exists():
-        with open(CALIBRATION_PATH) as f:
+    if calibration_path is None:
+        calibration_path = CALIBRATION_PATH
+    if calibration_path.exists():
+        with open(calibration_path) as f:
             raw = json.load(f)
         return {int(k): v for k, v in raw.items()}
     return None

@@ -1,6 +1,7 @@
 """
 第6层：帧级编排器（主入口）
 串联第1~5层：探测显存 → 计算分块参数 → 切片 → 推理 → NMS → 记录指标。
+支持 detect (水平框) 和 obb (旋转框) 两种检测模式。
 """
 
 import json
@@ -16,13 +17,13 @@ from ultralytics import YOLO
 
 if not __package__:
     from vram_monitor import VRAMMonitor
-    from tile_size_calculator import calculate_tile_params, calibrate, load_calibration_table, CALIBRATION_PATH
+    from tile_size_calculator import calculate_tile_params, calibrate, load_calibration_table, CALIBRATION_PATH, get_calibration_path
     from image_slicer import slice_image
     from tile_inference import TileInferenceEngine, TilingOOMError
     from tile_nms import merge_tiles
 else:
     from .vram_monitor import VRAMMonitor
-    from .tile_size_calculator import calculate_tile_params, calibrate, load_calibration_table, CALIBRATION_PATH
+    from .tile_size_calculator import calculate_tile_params, calibrate, load_calibration_table, CALIBRATION_PATH, get_calibration_path
     from .image_slicer import slice_image
     from .tile_inference import TileInferenceEngine, TilingOOMError
     from .tile_nms import merge_tiles
@@ -40,12 +41,23 @@ class DynamicTilePredictor:
         conf: float = 0.25,
         iou: float = 0.45,
         safety_margin_mb: float = 800.0,
+        task: str = "detect",
     ):
+        """
+        Args:
+            model_path: YOLO 模型权重路径
+            gpu_index: GPU 索引
+            conf: 置信度阈值
+            iou: IoU 阈值
+            safety_margin_mb: 显存安全余量 (MB)
+            task: "detect" (水平框) 或 "obb" (旋转框)
+        """
+        self.task = task
         self.device = torch.device(f"cuda:{gpu_index}" if torch.cuda.is_available() else "cpu")
         self.gpu_index = gpu_index
 
         # 加载 YOLO 模型
-        logger.info("Loading model from %s", model_path)
+        logger.info("Loading model from %s (task=%s)", model_path, task)
         self.model = YOLO(model_path)
         self.model.to(self.device)
 
@@ -55,13 +67,14 @@ class DynamicTilePredictor:
             safety_margin_mb=safety_margin_mb,
         )
 
-        # 第2层：加载或触发校准表
-        self.calibration_table = load_calibration_table()
+        # 第2层：加载或触发校准表 (按 task 隔离)
+        calib_path = get_calibration_path(task)
+        self.calibration_table = load_calibration_table(calib_path)
         if self.calibration_table is None:
-            logger.info("Calibration table not found, running calibration...")
-            self.calibration_table = calibrate(self.model)
+            logger.info("Calibration table not found at %s, running calibration...", calib_path)
+            self.calibration_table = calibrate(self.model, calibration_path=calib_path)
         else:
-            logger.info("Loaded calibration table: %s", self.calibration_table)
+            logger.info("Loaded calibration table from %s: %s", calib_path, self.calibration_table)
 
         # 第4层：推理引擎
         self.tile_engine = TileInferenceEngine(
@@ -69,6 +82,7 @@ class DynamicTilePredictor:
             device=self.device,
             conf_threshold=conf,
             iou_threshold=iou,
+            task=task,
         )
 
         # 指标记录
@@ -85,10 +99,11 @@ class DynamicTilePredictor:
             frame_id: 帧序号
 
         Returns:
-            np.ndarray: shape (K, 6)，全图坐标检测结果
+            np.ndarray:
+                detect 模式: shape (K, 6)，列 [x1,y1,x2,y2,conf,cls]
+                obb 模式:    shape (K, 10)，列 [x1,y1,x2,y2,x3,y3,x4,y4,conf,cls]
         """
         t_start = time.perf_counter()
-
         H, W = image.shape[:2]
 
         # ── Step 1: 探测显存 ──
@@ -101,13 +116,28 @@ class DynamicTilePredictor:
         if tile_size >= max(H, W):
             logger.debug("Frame %d: tile_size >= image, direct inference", frame_id)
             with torch.no_grad():
-                results = self.model(image, conf=self.tile_engine.conf_threshold,
-                                     iou=self.tile_engine.iou_threshold, verbose=False)
+                results = self.model(
+                    image,
+                    conf=self.tile_engine.conf_threshold,
+                    iou=self.tile_engine.iou_threshold,
+                    verbose=False,
+                    task=self.task,
+                )
             result = results[0]
-            if result.boxes is not None and len(result.boxes) > 0:
-                dets = result.boxes.data.cpu().numpy().copy()
+
+            if self.task == "obb":
+                if result.obb is not None and len(result.obb) > 0:
+                    corners = result.obb.xyxyxyxy.cpu().numpy().reshape(-1, 8)
+                    conf = result.obb.conf.cpu().numpy().reshape(-1, 1)
+                    cls = result.obb.cls.cpu().numpy().reshape(-1, 1)
+                    dets = np.concatenate([corners, conf, cls], axis=1)
+                else:
+                    dets = np.empty((0, 10), dtype=np.float32)
             else:
-                dets = np.empty((0, 6), dtype=np.float32)
+                if result.boxes is not None and len(result.boxes) > 0:
+                    dets = result.boxes.data.cpu().numpy().copy()
+                else:
+                    dets = np.empty((0, 6), dtype=np.float32)
 
             peak_vram = self.vram_monitor.probe().used_mb
             t_end = time.perf_counter()
@@ -157,7 +187,7 @@ class DynamicTilePredictor:
                 tiles = slice_image(image, tile_size, overlap_ratio)
 
         # ── Step 6: NMS 融合 ──
-        final_dets = merge_tiles(detections)
+        final_dets = merge_tiles(detections, task=self.task)
 
         # ── Step 7: 记录指标 ──
         peak_vram = self.vram_monitor.probe().used_mb
@@ -204,7 +234,7 @@ class DynamicTilePredictor:
         if limit > 0:
             image_paths = image_paths[:limit]
 
-        logger.info("Processing %d images from %s", len(image_paths), image_dir)
+        logger.info("Processing %d images from %s (task=%s)", len(image_paths), image_dir, self.task)
 
         for idx, img_path in enumerate(tqdm(image_paths, desc="DynamicTile")):
             image = cv2.imread(str(img_path))
@@ -215,16 +245,32 @@ class DynamicTilePredictor:
             H, W = image.shape[:2]
             dets = self.predict(image, frame_id=idx)
 
-            # 写入 YOLO 格式：class x_center y_center w h（归一化）
             txt_path = output_dir / f"{img_path.stem}.txt"
             with open(txt_path, "w") as f:
-                for det in dets:
-                    x1, y1, x2, y2, conf, cls_id = det
-                    x_center = ((x1 + x2) / 2.0) / W
-                    y_center = ((y1 + y2) / 2.0) / H
-                    w_norm = (x2 - x1) / W
-                    h_norm = (y2 - y1) / H
-                    f.write(f"{int(cls_id)} {x_center:.6f} {y_center:.6f} {w_norm:.6f} {h_norm:.6f} {conf:.6f}\n")
+                if self.task == "obb":
+                    # OBB 格式: cls x1 y1 x2 y2 x3 y3 x4 y4 conf (归一化)
+                    for det in dets:
+                        cls_id = int(det[9])
+                        x1, y1 = det[0] / W, det[1] / H
+                        x2, y2 = det[2] / W, det[3] / H
+                        x3, y3 = det[4] / W, det[5] / H
+                        x4, y4 = det[6] / W, det[7] / H
+                        conf = det[8]
+                        f.write(
+                            f"{cls_id} "
+                            f"{x1:.6f} {y1:.6f} {x2:.6f} {y2:.6f} "
+                            f"{x3:.6f} {y3:.6f} {x4:.6f} {y4:.6f} "
+                            f"{conf:.6f}\n"
+                        )
+                else:
+                    # detect 格式: cls x_center y_center w h conf (归一化)
+                    for det in dets:
+                        x1, y1, x2, y2, conf, cls_id = det
+                        x_center = ((x1 + x2) / 2.0) / W
+                        y_center = ((y1 + y2) / 2.0) / H
+                        w_norm = (x2 - x1) / W
+                        h_norm = (y2 - y1) / H
+                        f.write(f"{int(cls_id)} {x_center:.6f} {y_center:.6f} {w_norm:.6f} {h_norm:.6f} {conf:.6f}\n")
 
             # 每 50 帧清理一次缓存
             if (idx + 1) % 50 == 0:
