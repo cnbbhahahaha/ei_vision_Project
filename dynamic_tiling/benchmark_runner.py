@@ -210,6 +210,7 @@ class BenchmarkRunner:
         output_dir: str = "runs/dynamic_tiling_benchmark",
         task: str = "detect",
         resize_size: int = 640,
+        use_half: bool = False,
     ):
         """
         Args:
@@ -219,6 +220,7 @@ class BenchmarkRunner:
             output_dir: 输出目录
             task: "detect" (水平框) 或 "obb" (旋转框)
             resize_size: RESIZE 策略的目标尺寸 (detect=640, obb=1024)
+            use_half: 是否使用 FP16 半精度推理
         """
         self.model_path = model_path
         self.val_images_dir = Path(val_images_dir)
@@ -227,6 +229,7 @@ class BenchmarkRunner:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.task = task
         self.resize_size = resize_size
+        self.use_half = use_half
 
         self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
@@ -258,7 +261,15 @@ class BenchmarkRunner:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         model = YOLO(self.model_path)
-        model.to(self.device)
+        is_engine = self.model_path.endswith(".engine")
+        if not is_engine:
+            model.to(self.device)
+
+        if self.use_half and not is_engine:
+            model.model.half()
+            logger.info("FP16 mode enabled for strategy %s", strategy.value)
+        elif is_engine:
+            logger.info("TensorRT engine mode for strategy %s", strategy.value)
 
         engine = TileInferenceEngine(model=model, device=self.device, task=self.task)
         peak_vram_mb = 0.0
@@ -394,7 +405,7 @@ class BenchmarkRunner:
         out_dir = self.output_dir / "dynamic_tile"
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        predictor = DynamicTilePredictor(model_path=self.model_path, task=self.task)
+        predictor = DynamicTilePredictor(model_path=self.model_path, task=self.task, use_half=self.use_half)
         predictor.predict_batch(
             image_dir=str(self.val_images_dir),
             output_txt_dir=str(out_dir),
@@ -558,7 +569,8 @@ class BenchmarkRunner:
         """
         读取 metrics JSON，绘制双轴曲线图：
         左轴（蓝色）：available_budget_mb, peak_vram_mb
-        右轴（红色阶梯）：tile_size
+        右轴（红色阶梯）：decided_tile_size
+        并对整图直推帧额外标记实际执行尺寸。
         """
         import matplotlib
         matplotlib.use("Agg")
@@ -584,7 +596,15 @@ class BenchmarkRunner:
         frame_ids = [m["frame_id"] for m in metrics]
         budgets = [m["available_budget_mb"] for m in metrics]
         peaks = [m["peak_vram_mb"] for m in metrics]
-        tile_sizes = [m["tile_size"] for m in metrics]
+
+        # 新版 metrics 优先使用 decided_tile_size；旧版回退到 tile_size。
+        decided_tile_sizes = [m.get("decided_tile_size", m["tile_size"]) for m in metrics]
+        direct_frame_ids = []
+        direct_executed_sizes = []
+        for m in metrics:
+            if m.get("inference_mode") == "full_image":
+                direct_frame_ids.append(m["frame_id"])
+                direct_executed_sizes.append(m.get("executed_tile_size", m["tile_size"]))
 
         fig, ax1 = plt.subplots(figsize=(14, 6))
 
@@ -598,7 +618,23 @@ class BenchmarkRunner:
 
         # 右轴
         ax2 = ax1.twinx()
-        ax2.plot(frame_ids, tile_sizes, "r-", linewidth=1.5, drawstyle="steps-post", label="Tile Size")
+        ax2.plot(
+            frame_ids,
+            decided_tile_sizes,
+            "r-",
+            linewidth=1.5,
+            drawstyle="steps-post",
+            label="Decided Tile Size",
+        )
+        if direct_frame_ids:
+            ax2.scatter(
+                direct_frame_ids,
+                direct_executed_sizes,
+                color="darkorange",
+                s=16,
+                alpha=0.8,
+                label="Executed Full-Image Size",
+            )
         ax2.set_ylabel("Tile Size", color="red")
         ax2.tick_params(axis="y", labelcolor="red")
         ax2.set_ylim(bottom=0)
@@ -684,6 +720,10 @@ if __name__ == "__main__":
                         help="输出目录")
     parser.add_argument("--plots-only", action="store_true",
                         help="仅生成图表不跑 benchmark")
+    parser.add_argument("--half", action="store_true",
+                        help="使用 FP16 半精度推理")
+    parser.add_argument("--engine", action="store_true",
+                        help="使用 TensorRT engine 推理（需先 export 生成 .engine 文件）")
     parser.add_argument("--metrics-json", type=str,
                         default="../runs/dynamic_tiling_benchmark/dynamic_tile/tiling_metrics.json",
                         help="用于生成图表的 metrics JSON 路径")
@@ -705,6 +745,12 @@ if __name__ == "__main__":
         resize_size = 640
 
     model_path = args.model if args.model else default_model
+    if args.engine:
+        # 用 .engine 替换 .pt 后缀
+        if model_path.endswith(".pt"):
+            model_path = model_path[:-3] + ".engine"
+        elif not model_path.endswith(".engine"):
+            model_path = model_path + ".engine"
     images_dir = args.images if args.images else default_images
     labels_dir = args.labels if args.labels else default_labels
 
@@ -715,7 +761,7 @@ if __name__ == "__main__":
 
     if args.plots_only:
         runner = BenchmarkRunner(model_path, images_dir, labels_dir, args.output,
-                                 task=task, resize_size=resize_size)
+                                 task=task, resize_size=resize_size, use_half=args.half)
         runner.generate_dual_axis_plot(
             args.metrics_json,
             str(Path(args.output) / "dual_axis.png"),
@@ -727,7 +773,7 @@ if __name__ == "__main__":
         print("Plots generated.")
     else:
         runner = BenchmarkRunner(model_path, images_dir, labels_dir, args.output,
-                                 task=task, resize_size=resize_size)
+                                 task=task, resize_size=resize_size, use_half=args.half)
         results = runner.run_all()
         runner.generate_table(results)
         metrics_path = str(Path(args.output) / "dynamic_tile" / "tiling_metrics.json")

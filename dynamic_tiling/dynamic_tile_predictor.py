@@ -17,13 +17,13 @@ from ultralytics import YOLO
 
 if not __package__:
     from vram_monitor import VRAMMonitor
-    from tile_size_calculator import calculate_tile_params, calibrate, load_calibration_table, CALIBRATION_PATH, get_calibration_path
+    from tile_size_calculator import TileSizeDecider, calibrate, load_calibration_table, CALIBRATION_PATH, get_calibration_path
     from image_slicer import slice_image
     from tile_inference import TileInferenceEngine, TilingOOMError
     from tile_nms import merge_tiles
 else:
     from .vram_monitor import VRAMMonitor
-    from .tile_size_calculator import calculate_tile_params, calibrate, load_calibration_table, CALIBRATION_PATH, get_calibration_path
+    from .tile_size_calculator import TileSizeDecider, calibrate, load_calibration_table, CALIBRATION_PATH, get_calibration_path
     from .image_slicer import slice_image
     from .tile_inference import TileInferenceEngine, TilingOOMError
     from .tile_nms import merge_tiles
@@ -40,8 +40,9 @@ class DynamicTilePredictor:
         gpu_index: int = 0,
         conf: float = 0.25,
         iou: float = 0.45,
-        safety_margin_mb: float = 800.0,
+        safety_margin_mb: float | None = None,
         task: str = "detect",
+        use_half: bool = False,
     ):
         """
         Args:
@@ -49,17 +50,27 @@ class DynamicTilePredictor:
             gpu_index: GPU 索引
             conf: 置信度阈值
             iou: IoU 阈值
-            safety_margin_mb: 显存安全余量 (MB)
+            safety_margin_mb: 显存安全余量 (MB)，None 则按总显存 6% 自动计算
             task: "detect" (水平框) 或 "obb" (旋转框)
+            use_half: 是否使用 FP16 半精度推理
         """
         self.task = task
         self.device = torch.device(f"cuda:{gpu_index}" if torch.cuda.is_available() else "cpu")
         self.gpu_index = gpu_index
 
         # 加载 YOLO 模型
-        logger.info("Loading model from %s (task=%s)", model_path, task)
+        is_engine = model_path.endswith(".engine")
+        logger.info("Loading model from %s (task=%s, half=%s, tensorrt=%s)",
+                     model_path, task, use_half, is_engine)
         self.model = YOLO(model_path)
-        self.model.to(self.device)
+        if not is_engine:
+            self.model.to(self.device)
+
+        if use_half and not is_engine:
+            self.model.model.half()
+            logger.info("FP16 mode enabled")
+        elif is_engine:
+            logger.info("TensorRT engine loaded (FP16 already baked in)")
 
         # 第1层：显存探针
         self.vram_monitor = VRAMMonitor(
@@ -67,7 +78,7 @@ class DynamicTilePredictor:
             safety_margin_mb=safety_margin_mb,
         )
 
-        # 第2层：加载或触发校准表 (按 task 隔离)
+        # 第2层：加载或触发校准表 (按 task 隔离) → 创建带滞后的决策器
         calib_path = get_calibration_path(task)
         self.calibration_table = load_calibration_table(calib_path)
         if self.calibration_table is None:
@@ -75,6 +86,10 @@ class DynamicTilePredictor:
             self.calibration_table = calibrate(self.model, calibration_path=calib_path)
         else:
             logger.info("Loaded calibration table from %s: %s", calib_path, self.calibration_table)
+
+        self.tile_decider = TileSizeDecider(
+            calibration_table=self.calibration_table,
+        )
 
         # 第4层：推理引擎
         self.tile_engine = TileInferenceEngine(
@@ -109,11 +124,14 @@ class DynamicTilePredictor:
         # ── Step 1: 探测显存 ──
         budget = self.vram_monitor.get_available_budget_mb()
 
-        # ── Step 2: 计算分块参数 ──
-        tile_size, overlap_ratio = calculate_tile_params(budget, self.calibration_table)
+        # ── Step 2: 计算分块参数（带滞后防震荡）──
+        tile_size, overlap_ratio = self.tile_decider.decide(budget)
+        decided_tile_size = tile_size
+        decided_overlap_ratio = overlap_ratio
+        image_max_side = max(H, W)
 
         # 如果 tile_size >= 原图最大边，整图直推（不分块）
-        if tile_size >= max(H, W):
+        if tile_size >= image_max_side:
             logger.debug("Frame %d: tile_size >= image, direct inference", frame_id)
             with torch.no_grad():
                 results = self.model(
@@ -145,7 +163,13 @@ class DynamicTilePredictor:
 
             self.metrics.append({
                 "frame_id": frame_id,
-                "tile_size": max(H, W),
+                # `tile_size` 保持兼容旧版 metrics，表示本帧最终执行尺寸。
+                "tile_size": image_max_side,
+                "decided_tile_size": decided_tile_size,
+                "executed_tile_size": image_max_side,
+                "image_max_side": image_max_side,
+                "inference_mode": "full_image",
+                "decided_overlap_ratio": round(decided_overlap_ratio, 3),
                 "overlap_ratio": 0.0,
                 "available_budget_mb": round(budget, 2),
                 "peak_vram_mb": round(peak_vram, 2),
@@ -185,6 +209,8 @@ class DynamicTilePredictor:
                     retries, max_retries, old_tile_size, tile_size,
                 )
                 tiles = slice_image(image, tile_size, overlap_ratio)
+                # 重置 decider 状态，避免下一帧基于旧值误判升级
+                self.tile_decider.reset()
 
         # ── Step 6: NMS 融合 ──
         final_dets = merge_tiles(detections, task=self.task)
@@ -197,7 +223,13 @@ class DynamicTilePredictor:
 
         self.metrics.append({
             "frame_id": frame_id,
+            # `tile_size` 保持兼容旧版 metrics，表示本帧最终执行尺寸。
             "tile_size": tile_size,
+            "decided_tile_size": decided_tile_size,
+            "executed_tile_size": tile_size,
+            "image_max_side": image_max_side,
+            "inference_mode": "tiled",
+            "decided_overlap_ratio": round(decided_overlap_ratio, 3),
             "overlap_ratio": round(overlap_ratio, 3),
             "available_budget_mb": round(budget, 2),
             "peak_vram_mb": round(peak_vram, 2),
