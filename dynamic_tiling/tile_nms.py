@@ -10,6 +10,7 @@ OBB IoU 使用 cv2.rotatedRectangleIntersection (C++ 实现) 替代手写几何�
 
 import cv2
 import numpy as np
+import torch
 
 TOP_K = 5000  # NMS 前置信度截断上限
 
@@ -248,14 +249,14 @@ def merge_tiles(
         cls_mask = all_dets[:, cls_idx] == cls_id
         cls_indices = np.where(cls_mask)[0]
         cls_dets = all_dets[cls_mask]
+        cls_scores = cls_dets[:, conf_idx]
 
         if task == "obb":
             cls_boxes = cls_dets[:, :8]
+            keep_cls = nms_numpy(cls_boxes, cls_scores, final_iou_threshold, task)
         else:
             cls_boxes = cls_dets[:, :4]
-        cls_scores = cls_dets[:, conf_idx]
-
-        keep_cls = nms_numpy(cls_boxes, cls_scores, final_iou_threshold, task)
+            keep_cls = _nms_detect_fast(cls_boxes, cls_scores, final_iou_threshold)
         keep_all.extend(cls_indices[keep_cls].tolist())
 
     if not keep_all:
@@ -265,3 +266,25 @@ def merge_tiles(
     # 按置信度降序
     result = result[np.argsort(result[:, conf_idx])[::-1]]
     return result
+
+
+def _nms_detect_fast(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    iou_threshold: float,
+) -> np.ndarray:
+    """detect 模式优先走 torch NMS，失败时回退 numpy 实现。"""
+    if boxes.shape[0] == 0:
+        return np.array([], dtype=np.int64)
+    if boxes.shape[0] == 1:
+        return np.array([0], dtype=np.int64)
+
+    try:
+        keep = torch.ops.torchvision.nms(
+            torch.from_numpy(boxes.astype(np.float32, copy=False)),
+            torch.from_numpy(scores.astype(np.float32, copy=False)),
+            iou_threshold,
+        )
+        return keep.cpu().numpy().astype(np.int64, copy=False)
+    except (AttributeError, RuntimeError):
+        return nms_numpy(boxes, scores, iou_threshold, task="detect")

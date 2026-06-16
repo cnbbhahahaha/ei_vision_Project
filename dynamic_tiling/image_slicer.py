@@ -24,8 +24,9 @@ def slice_image(image: np.ndarray, tile_size: int, overlap_ratio: float) -> list
     H, W = image.shape[:2]
     stride = int(tile_size * (1.0 - overlap_ratio))
 
-    # ── 小图直推：如果图比 tile 小，填充后返回单块 ──
-    if H < tile_size or W < tile_size:
+    # ── 双边都小于 tile 时，填充后返回单块 ──
+    # 如果只有一边小于 tile，仍应进入常规切片逻辑，确保输出保持 square tile。
+    if H < tile_size and W < tile_size:
         pad_h = max(0, tile_size - H)
         pad_w = max(0, tile_size - W)
         padded = cv2.copyMakeBorder(

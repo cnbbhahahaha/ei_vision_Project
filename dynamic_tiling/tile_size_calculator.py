@@ -8,6 +8,7 @@ import json
 import logging
 from pathlib import Path
 
+import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 CALIBRATION_PATH = Path(__file__).parent / "tile_vram_calibration.json"
 CALIBRATION_PATH_OBB = Path(__file__).parent / "tile_vram_calibration_obb.json"
 
-DEFAULT_CALIBRATION_SIZES = [320, 416, 512, 640, 768, 960, 1024, 1280, 1536, 2048, 2560]
+DEFAULT_CALIBRATION_SIZES = [320, 416, 512, 640, 768, 960, 1024, 1280, 1536, 1920, 2048, 2560]
 
 
 def get_calibration_path(task: str = "detect") -> Path:
@@ -25,16 +26,48 @@ def get_calibration_path(task: str = "detect") -> Path:
     return CALIBRATION_PATH
 
 
+def sanitize_calibration_table(calibration_table: dict) -> dict[int, float]:
+    """
+    将校准表规范化为按 tile_size 递增、峰值显存单调不下降的形式。
+
+    标定过程会受到 CUDA allocator 预热和瞬时波动影响，原始测量值可能出现
+    `tile_size` 增大但峰值显存变小的噪声点。决策器的查表逻辑要求表项近似单调，
+    因此这里用累计最大值构造单调包络，避免预算决策被异常点提前截断。
+    """
+    normalized = {
+        int(size): round(float(peak_mb), 2)
+        for size, peak_mb in calibration_table.items()
+    }
+    items = sorted(normalized.items())
+    sanitized: dict[int, float] = {}
+    running_peak = 0.0
+
+    for size, peak_mb in items:
+        running_peak = max(running_peak, peak_mb)
+        if running_peak > peak_mb:
+            logger.warning(
+                "Calibration peak adjusted for monotonicity: tile_size=%d %.2fMB -> %.2fMB",
+                size,
+                peak_mb,
+                running_peak,
+            )
+        sanitized[size] = round(running_peak, 2)
+
+    return sanitized
+
+
 # ── 离线标定 ──────────────────────────────────────────────────────
 
 def calibrate(model, calibration_sizes=None, calibration_path=None) -> dict:
-    """离线标定：对每个 tile_size 测量峰值显存"""
+    """离线标定：按真实推理路径对每个 tile_size 测量峰值显存"""
     if calibration_sizes is None:
         calibration_sizes = DEFAULT_CALIBRATION_SIZES
     if calibration_path is None:
         calibration_path = CALIBRATION_PATH
 
-    device = next(model.model.parameters()).device
+    if not torch.cuda.is_available():
+        raise RuntimeError("VRAM calibration requires CUDA")
+
     table: dict[int, float] = {}
 
     logger.info("Starting VRAM calibration for tile sizes: %s", calibration_sizes)
@@ -43,20 +76,19 @@ def calibrate(model, calibration_sizes=None, calibration_path=None) -> dict:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
-        dummy = torch.randn(1, 3, size, size, device=device)
+        # 使用 uint8 numpy 图像并显式传入 imgsz，确保走与运行时一致的预处理路径。
+        dummy = np.random.randint(0, 256, (size, size, 3), dtype=np.uint8)
 
         with torch.no_grad():
-            _ = model(dummy, verbose=False)
+            _ = model(dummy, imgsz=size, verbose=False)
 
-        peak_bytes = torch.cuda.max_memory_allocated(device)
+        peak_bytes = torch.cuda.max_memory_allocated()
         peak_mb = peak_bytes / (1024 * 1024)
 
-        # 扣除 dummy 本身的显存
-        dummy_mb = dummy.element_size() * dummy.numel() / (1024 * 1024)
-        net_peak_mb = max(0.0, peak_mb - dummy_mb)
+        table[size] = round(peak_mb, 2)
+        logger.info("  tile_size=%d  ->  peak_vram=%.1f MB", size, peak_mb)
 
-        table[size] = round(net_peak_mb, 2)
-        logger.info("  tile_size=%d  ->  peak_vram=%.1f MB", size, net_peak_mb)
+    table = sanitize_calibration_table(table)
 
     # 保存 JSON
     with open(calibration_path, "w") as f:
@@ -73,7 +105,7 @@ def load_calibration_table(calibration_path=None) -> dict | None:
     if calibration_path.exists():
         with open(calibration_path) as f:
             raw = json.load(f)
-        return {int(k): v for k, v in raw.items()}
+        return sanitize_calibration_table(raw)
     return None
 
 
@@ -128,7 +160,7 @@ class TileSizeDecider:
             confirm_frames: 新 tile_size 需连续出现的帧数才生效
             hysteresis_ratio: 升级/降级的滞回 margin 比例
         """
-        self._calib_table = calibration_table
+        self._calib_table = sanitize_calibration_table(calibration_table)
         self._model_const_vram_mb = model_const_vram_mb
         self._min_tile_size = min_tile_size
         self._max_tile_size = max_tile_size
@@ -139,8 +171,8 @@ class TileSizeDecider:
         self._budget_alpha = max(0.0, min(1.0, budget_smoothing_alpha))
 
         # 校准表排序索引
-        self._calib_sizes = sorted(calibration_table.keys())
-        self._calib_peaks = [calibration_table[s] for s in self._calib_sizes]
+        self._calib_sizes = sorted(self._calib_table.keys())
+        self._calib_peaks = [self._calib_table[s] for s in self._calib_sizes]
 
         # 持久状态
         self._current_tile_size: int | None = None

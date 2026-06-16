@@ -59,6 +59,11 @@ class TileInferenceEngine:
         self.iou_threshold = iou_threshold
         self.task = task
 
+    def _resolve_tile_imgsz(self, tile: dict) -> int:
+        """运行时将网络输入尺寸固定为当前 tile 尺寸。"""
+        crop = tile["crop"]
+        return max(crop.shape[:2])
+
     # ── 公开接口 ──────────────────────────────────────────────────
 
     def run(self, tiles: list[dict]) -> list[np.ndarray]:
@@ -85,20 +90,15 @@ class TileInferenceEngine:
         if isinstance(self.model.model, str) and self.model.model.endswith(".engine"):
             return self._serial_inference(tiles)
 
-        # tile 数超出上限时回退串行，防止大 batch 撑满显存
         if len(tiles) > MAX_BATCH_TILES:
-            logger.debug(
-                "%d tiles exceeds MAX_BATCH_TILES=%d, using serial",
-                len(tiles), MAX_BATCH_TILES,
-            )
-            return self._serial_inference(tiles)
+            return self._chunked_batch_inference(tiles)
 
-        # 多 tile (2-4)：batch 前向
+        return self._run_batched_or_serial(tiles)
+
+    def _run_batched_or_serial(self, tiles: list[dict]) -> list[np.ndarray]:
+        """优先 batch，单次 batch OOM 时仅对当前 tiles 回退串行。"""
         try:
-            detections = self._batch_inference(tiles)
-            # 及时释放 batch 分配的显存，防止碎片污染后续帧
-            torch.cuda.empty_cache()
-            return detections
+            return self._batch_inference(tiles)
         except torch.cuda.OutOfMemoryError:
             logger.warning(
                 "Batch inference OOM (%d tiles, size=%d), falling back to serial",
@@ -107,6 +107,23 @@ class TileInferenceEngine:
             )
             torch.cuda.empty_cache()
             return self._serial_inference(tiles)
+
+    def _chunked_batch_inference(self, tiles: list[dict]) -> list[np.ndarray]:
+        """
+        将大于 MAX_BATCH_TILES 的 tiles 按固定 chunk 分段 batch，
+        避免 9+ tiles 整帧退化为完全串行。
+        """
+        logger.debug(
+            "%d tiles exceeds MAX_BATCH_TILES=%d, using chunked batch",
+            len(tiles), MAX_BATCH_TILES,
+        )
+        detections_list: list[np.ndarray] = []
+
+        for start in range(0, len(tiles), MAX_BATCH_TILES):
+            chunk = tiles[start:start + MAX_BATCH_TILES]
+            detections_list.extend(self._run_batched_or_serial(chunk))
+
+        return detections_list
 
     # ── 批处理推理 (batch) ───────────────────────────────────────
 
@@ -117,35 +134,40 @@ class TileInferenceEngine:
 
         预处理路径与 ultralytics 内部一致：resize→BGR→RGB, uint8→float32/255, HWC→CHW。
         """
-        # 获取模型推理尺寸（与串行路径 YOLO 自动 resize 到的尺寸保持一致）
-        imgsz = self.model.overrides.get("imgsz") or 1024
-        if isinstance(imgsz, (list, tuple)):
-            imgsz = imgsz[0]
+        # 将 batch/serial 路径统一绑定到当前 tile_size，避免与离线标定脱钩。
+        imgsz = self._resolve_tile_imgsz(tiles[0])
 
-        batch_tensors = []
+        batch_images = np.empty((len(tiles), imgsz, imgsz, 3), dtype=np.uint8)
         scale_factors = []  # 每个 tile 从 imgsz 到原始尺寸的缩放比
-        for tile in tiles:
+        for i, tile in enumerate(tiles):
             crop = tile["crop"]  # (H, W, 3) uint8 BGR
             orig_h, orig_w = crop.shape[:2]
+            tile_imgsz = self._resolve_tile_imgsz(tile)
+            if tile_imgsz != imgsz:
+                raise ValueError("All tiles in a batch must share the same tile size")
 
-            # 缩放到 imgsz（与 ultralytics LetterBox 行为近似）
-            crop_resized = cv2.resize(crop, (imgsz, imgsz), interpolation=cv2.INTER_LINEAR)
-
-            # BGR → RGB, HWC → CHW, uint8 → float32 [0,1]
-            crop_rgb = cv2.cvtColor(crop_resized, cv2.COLOR_BGR2RGB)
-            t = torch.from_numpy(crop_rgb).permute(2, 0, 1).float() / 255.0
-            batch_tensors.append(t)
+            if orig_h == imgsz and orig_w == imgsz:
+                batch_images[i] = crop
+            else:
+                batch_images[i] = cv2.resize(
+                    crop, (imgsz, imgsz), interpolation=cv2.INTER_LINEAR
+                )
             scale_factors.append((orig_w / imgsz, orig_h / imgsz))
 
-        batch = torch.stack(batch_tensors).to(self.device)  # (B, 3, imgsz, imgsz)
-
         # 与模型 dtype 对齐（FP16 模式时自动转换；TensorRT engine 跳过）
+        model_dtype = torch.float32
         try:
             model_dtype = next(self.model.model.parameters()).dtype
-            if batch.dtype != model_dtype:
-                batch = batch.to(model_dtype)
         except (AttributeError, StopIteration):
             pass  # TensorRT engine — 引擎内部处理 dtype 转换
+
+        batch_rgb = np.ascontiguousarray(batch_images[..., ::-1].transpose(0, 3, 1, 2))
+        batch = torch.from_numpy(batch_rgb).to(
+            device=self.device,
+            dtype=model_dtype,
+            non_blocking=True,
+        )
+        batch = batch.div_(255.0)
 
         with torch.no_grad():
             results = self.model(
@@ -175,6 +197,7 @@ class TileInferenceEngine:
                 with torch.no_grad():
                     results = self.model(
                         crop,
+                        imgsz=self._resolve_tile_imgsz(tile),
                         conf=self.conf_threshold,
                         iou=self.iou_threshold,
                         verbose=False,

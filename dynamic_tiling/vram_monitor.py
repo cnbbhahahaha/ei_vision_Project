@@ -291,6 +291,8 @@ class VRAMMonitor:
         轻量探测：只返回 available_budget_mb (float)。
         跳过 VRAMBudget 对象构造，适合高频调用。
         """
+        self._probe_count += 1
+
         if self._nvml_available:
             handle = pynvml.nvmlDeviceGetHandleByIndex(self.gpu_index)
             info = pynvml.nvmlDeviceGetMemoryInfo(handle)
@@ -307,18 +309,30 @@ class VRAMMonitor:
 
         # 异常值拒绝
         if not self._validate_reading(used_mb, total_mb):
+            self._rejected_count += 1
+            if self._smoothed_used_mb is not None:
+                used_sm = self._smoothed_used_mb
+            else:
+                used_sm = used_mb
             if self._smoothed_free_mb is not None:
                 free_sm = self._smoothed_free_mb
             else:
                 free_sm = free_mb
         else:
             alpha = self.smoothing_alpha
-            if self._smoothed_free_mb is None:
+            if self._smoothed_used_mb is None:
+                self._smoothed_used_mb = used_mb
                 self._smoothed_free_mb = free_mb
             else:
+                self._smoothed_used_mb = (
+                    alpha * used_mb + (1 - alpha) * self._smoothed_used_mb
+                )
                 self._smoothed_free_mb = (
                     alpha * free_mb + (1 - alpha) * self._smoothed_free_mb
                 )
+            used_sm = self._smoothed_used_mb
+            if self._smoothed_free_mb is None:
+                self._smoothed_free_mb = free_mb
             free_sm = self._smoothed_free_mb
 
         budget = free_sm - self.safety_margin_mb - self.os_reserve_mb

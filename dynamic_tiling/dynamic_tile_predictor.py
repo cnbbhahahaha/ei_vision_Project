@@ -82,6 +82,11 @@ class DynamicTilePredictor:
         calib_path = get_calibration_path(task)
         self.calibration_table = load_calibration_table(calib_path)
         if self.calibration_table is None:
+            if is_engine:
+                raise RuntimeError(
+                    f"Calibration table not found at {calib_path}. "
+                    "TensorRT engine mode requires a precomputed calibration table."
+                )
             logger.info("Calibration table not found at %s, running calibration...", calib_path)
             self.calibration_table = calibrate(self.model, calibration_path=calib_path)
         else:
@@ -136,6 +141,7 @@ class DynamicTilePredictor:
             with torch.no_grad():
                 results = self.model(
                     image,
+                    imgsz=image_max_side,
                     conf=self.tile_engine.conf_threshold,
                     iou=self.tile_engine.iou_threshold,
                     verbose=False,
