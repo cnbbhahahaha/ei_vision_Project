@@ -1,7 +1,7 @@
 """
-第5层：跨块 NMS 融合器
+第5层：跨块 WBF 融合器
 对来自多个分块的全图坐标检测结果进行去重融合，输出最终检测结果。
-两阶段 NMS：块内预处理 + 跨块去重。
+使用按类别的 Weighted Box Fusion，避免块边缘目标被传统 NMS 截断。
 支持 detect (水平框) 和 obb (旋转框) 两种模式。
 
 OBB IoU 使用 cv2.rotatedRectangleIntersection (C++ 实现) 替代手写几何算法，
@@ -96,7 +96,77 @@ def _iou_xyxy_vectorized(box: np.ndarray, others: np.ndarray) -> np.ndarray:
     return inter / union
 
 
-# ── NMS ──────────────────────────────────────────────────────────
+# ── WBF ──────────────────────────────────────────────────────────
+
+def wbf_numpy(
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    iou_threshold: float,
+    task: str = "detect",
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Weighted Box Fusion。
+
+    Args:
+        boxes: detect 模式 (N, 4) xyxy 格式；obb 模式 (N, 8) 四角点格式
+        scores: (N,) 置信度
+        iou_threshold: IoU 聚类阈值
+        task: "detect" 或 "obb"
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]:
+            融合后的 boxes 和 scores
+    """
+    box_dim = 8 if task == "obb" else 4
+    if boxes.shape[0] == 0:
+        return (
+            np.empty((0, box_dim), dtype=np.float32),
+            np.empty((0,), dtype=np.float32),
+        )
+
+    boxes = boxes.astype(np.float32, copy=False)
+    scores = scores.astype(np.float32, copy=False)
+
+    active_indices = list(range(len(scores)))
+    fused_boxes = []
+    fused_scores = []
+
+    while active_indices:
+        active_array = np.asarray(active_indices, dtype=np.int64)
+        max_pos = int(np.argmax(scores[active_array]))
+        i = active_indices[max_pos]
+
+        if task == "obb":
+            ious = np.array(
+                [_iou_obb(boxes[i], boxes[j]) for j in active_indices],
+                dtype=np.float32,
+            )
+        else:
+            ious = _iou_xyxy_vectorized(boxes[i], boxes[active_array])
+
+        cluster_mask = ious > iou_threshold
+        cluster_indices = active_array[cluster_mask]
+        cluster_boxes = boxes[cluster_indices]
+        cluster_scores = scores[cluster_indices]
+
+        new_box = np.average(cluster_boxes, axis=0, weights=cluster_scores)
+        cluster_size = len(cluster_scores)
+        new_score = min(
+            1.0,
+            (float(np.sum(cluster_scores)) / cluster_size)
+            * (1.0 + (cluster_size - 1) / cluster_size),
+        )
+
+        fused_boxes.append(new_box.astype(np.float32, copy=False))
+        fused_scores.append(np.float32(new_score))
+
+        clustered = set(cluster_indices.tolist())
+        active_indices = [idx for idx in active_indices if idx not in clustered]
+
+    return np.vstack(fused_boxes), np.asarray(fused_scores, dtype=np.float32)
+
+
+# ── NMS（保留兼容性） ─────────────────────────────────────────────
 
 def nms_numpy(
     boxes: np.ndarray,
@@ -203,14 +273,14 @@ def merge_tiles(
     task: str = "detect",
 ) -> np.ndarray:
     """
-    跨块 NMS 融合：块内预处理 + 全局 NMS。
+    跨块 WBF 融合：按类别执行全局 Weighted Box Fusion。
 
     Args:
         detections_list: list of (N_i, 6) 或 (N_i, 10)
             detect: [x1,y1,x2,y2,conf,cls]  (conf=col4, cls=col5)
             obb:    [x1,y1,x2,y2,x3,y3,x4,y4,conf,cls]  (conf=col8, cls=col9)
-        overlap_iou_threshold: 重叠区跨块去重 IoU 阈值（暂保留）
-        final_iou_threshold: 最终全局 NMS IoU 阈值
+        overlap_iou_threshold: WBF 聚类 IoU 阈值
+        final_iou_threshold: 为兼容旧接口保留，当前未使用
         task: "detect" 或 "obb"
 
     Returns:
@@ -229,7 +299,6 @@ def merge_tiles(
     if not non_empty:
         return np.empty((0, num_cols), dtype=np.float32)
 
-    # ── 阶段1：单 tile 内 NMS 直接合并后全局 NMS ──
     # 合并所有 tile 的检测
     all_dets = np.vstack(non_empty)
 
@@ -238,31 +307,46 @@ def merge_tiles(
         top_indices = np.argsort(all_dets[:, conf_idx])[::-1][:TOP_K]
         all_dets = all_dets[top_indices]
 
-    # 按置信度降序
-    order = np.argsort(all_dets[:, conf_idx])[::-1]
-    all_dets = all_dets[order]
-
-    # 全局 NMS（按类别独立执行以避免跨类抑制）
+    # 全局 WBF（按类别独立执行以避免跨类融合）
     classes = np.unique(all_dets[:, cls_idx])
-    keep_all = []
+    fused_results = []
     for cls_id in classes:
         cls_mask = all_dets[:, cls_idx] == cls_id
-        cls_indices = np.where(cls_mask)[0]
         cls_dets = all_dets[cls_mask]
         cls_scores = cls_dets[:, conf_idx]
 
         if task == "obb":
             cls_boxes = cls_dets[:, :8]
-            keep_cls = nms_numpy(cls_boxes, cls_scores, final_iou_threshold, task)
         else:
             cls_boxes = cls_dets[:, :4]
-            keep_cls = _nms_detect_fast(cls_boxes, cls_scores, final_iou_threshold)
-        keep_all.extend(cls_indices[keep_cls].tolist())
+        fused_boxes, fused_scores = wbf_numpy(
+            cls_boxes,
+            cls_scores,
+            overlap_iou_threshold,
+            task,
+        )
 
-    if not keep_all:
+        if fused_boxes.shape[0] == 0:
+            continue
+
+        cls_column = np.full(
+            (fused_boxes.shape[0], 1),
+            cls_id,
+            dtype=np.float32,
+        )
+        fused_cls = np.hstack(
+            [
+                fused_boxes.astype(np.float32, copy=False),
+                fused_scores[:, None].astype(np.float32, copy=False),
+                cls_column,
+            ]
+        )
+        fused_results.append(fused_cls)
+
+    if not fused_results:
         return np.empty((0, num_cols), dtype=np.float32)
 
-    result = all_dets[sorted(keep_all)]
+    result = np.vstack(fused_results).astype(np.float32, copy=False)
     # 按置信度降序
     result = result[np.argsort(result[:, conf_idx])[::-1]]
     return result

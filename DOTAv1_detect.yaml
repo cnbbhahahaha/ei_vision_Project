@@ -1,0 +1,8 @@
+# DOTAv1_detect — 由OBB转换而来的detect任务数据集
+path: D:/dataset_DOTAv1/DOTAv1_detect
+train: images/train
+val: images/val
+test: images/test
+
+nc: 15
+names: ['plane', 'ship', 'storage-tank', 'baseball-diamond', 'tennis-court', 'basketball-court', 'ground-track-field', 'harbor', 'bridge', 'small-vehicle', 'large-vehicle', 'helicopter', 'roundabout', 'soccer-ball-field', 'swimming-pool']
